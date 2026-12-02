@@ -47,7 +47,7 @@ class ProcessingOptions(BaseModel):
         return value
 
 
-class RemoveUrlRequest(ProcessingOptions):
+class RemoveUrlRequest(BaseModel):
     image_url: HttpUrl = Field(description="Public http(s) URL of the source image.")
 
 

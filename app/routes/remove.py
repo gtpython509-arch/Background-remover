@@ -8,7 +8,7 @@ import functools
 import logging
 from pathlib import PurePosixPath
 
-from fastapi import APIRouter, Depends, File, Form, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Request, Response, UploadFile, status
 
 from app import metrics
 from app.config import Settings, get_settings
@@ -25,7 +25,6 @@ from app.schemas import (
     RemoveUrlRequest,
 )
 from app.security import require_api_key
-from app.storage import StorageError, get_storage
 
 log = logging.getLogger(__name__)
 
@@ -64,39 +63,6 @@ async def _read_upload(upload: UploadFile, settings: Settings) -> bytes:
     return b"".join(chunks)
 
 
-def _options_from_form(
-    output_format: str | None,
-    background: str | None,
-    feather: float,
-    threshold: float | None,
-    edge_contrast: float,
-    max_output_dimension: int | None,
-    upload: bool,
-) -> ProcessingOptions:
-    """Validate form fields through the same model used for JSON bodies.
-
-    model_validate(), not the constructor: multipart fields are plain strings,
-    so letting pydantic coerce them is what turns `output_format=gif` into a
-    clean 400 instead of a type error.
-    """
-    try:
-        return ProcessingOptions.model_validate(
-            {
-                "output_format": output_format or None,
-                "background": background or None,
-                "feather": feather,
-                "threshold": threshold,
-                "edge_contrast": edge_contrast,
-                "max_output_dimension": max_output_dimension,
-                "upload": upload,
-            }
-        )
-    except ValueError as exc:
-        raise ApiError(
-            f"Invalid processing options: {exc}", code="invalid_options"
-        ) from None
-
-
 async def _run_pipeline(
     data: bytes,
     options: ProcessingOptions,
@@ -120,33 +86,6 @@ async def _run_pipeline(
     result = await get_runner().run(job)
     metrics.inc("rmbg_images_processed_total", {"format": result.extension})
     return result
-
-
-async def _maybe_upload(
-    result: ProcessResult, filename: str, options: ProcessingOptions
-) -> str | None:
-    """Push to object storage off the inference slot, so network latency does
-    not occupy an inference worker."""
-    if not options.upload:
-        return None
-
-    storage = get_storage()
-    if not storage.enabled:
-        raise ApiError(
-            "upload=true was requested but object storage is not configured.",
-            code="storage_disabled",
-        )
-
-    key = storage.build_key(filename, result.extension)
-    try:
-        url = await asyncio.to_thread(
-            storage.upload, result.payload, key, result.media_type
-        )
-    except StorageError as exc:
-        raise ApiError(str(exc), status_code=502, code="storage_error") from None
-
-    metrics.inc("rmbg_uploads_total")
-    return url
 
 
 def _output_filename(original: str | None, extension: str) -> str:
@@ -188,20 +127,11 @@ def _binary_response(result: ProcessResult, filename: str) -> Response:
 async def remove_background_binary(
     request: Request,
     file: UploadFile = File(..., description="Source image"),
-    output_format: str | None = Form(None),
-    background: str | None = Form(None),
-    feather: float = Form(0.0),
-    threshold: float | None = Form(None),
-    edge_contrast: float = Form(0.0),
-    max_output_dimension: int | None = Form(None),
     identity: str = Depends(require_api_key),
     settings: Settings = Depends(get_settings),
 ) -> Response:
     enforce_rate_limit(request, identity)
-    options = _options_from_form(
-        output_format, background, feather, threshold, edge_contrast,
-        max_output_dimension, upload=False,
-    )
+    options = ProcessingOptions()
     data = await _read_upload(file, settings)
     result = await _run_pipeline(data, options, settings, file.content_type)
 
@@ -219,45 +149,31 @@ async def remove_background_binary(
 
 
 # --------------------------------------------------------------------------- #
-# JSON endpoint - base64 and/or a storage URL.
+# JSON endpoint - base64 output.
 # --------------------------------------------------------------------------- #
 @router.post(
     "/remove/json",
     response_model=RemoveJsonResponse,
-    summary="Remove the background and return JSON (base64 and/or storage URL)",
+    summary="Remove the background and return JSON (base64)",
 )
 async def remove_background_json(
     request: Request,
     file: UploadFile = File(...),
-    output_format: str | None = Form(None),
-    background: str | None = Form(None),
-    feather: float = Form(0.0),
-    threshold: float | None = Form(None),
-    edge_contrast: float = Form(0.0),
-    max_output_dimension: int | None = Form(None),
-    upload: bool = Form(False),
-    include_base64: bool = Form(True),
     identity: str = Depends(require_api_key),
     settings: Settings = Depends(get_settings),
 ) -> RemoveJsonResponse:
     enforce_rate_limit(request, identity)
-    options = _options_from_form(
-        output_format, background, feather, threshold, edge_contrast,
-        max_output_dimension, upload,
-    )
+    options = ProcessingOptions()
     data = await _read_upload(file, settings)
     result = await _run_pipeline(data, options, settings, file.content_type)
-    storage_url = await _maybe_upload(result, file.filename or "image", options)
 
     return RemoveJsonResponse(
         request_id=request_id_var.get() or "",
         filename=_output_filename(file.filename, result.extension),
         content_type=result.media_type,
         bytes=len(result.payload),
-        image_base64=(
-            base64.b64encode(result.payload).decode() if include_base64 else None
-        ),
-        storage_url=storage_url,
+        image_base64=base64.b64encode(result.payload).decode(),
+        storage_url=None,
         meta=result.meta,
         timings_ms=result.timings_ms,
     )
@@ -274,14 +190,6 @@ async def remove_background_json(
 async def remove_background_batch(
     request: Request,
     files: list[UploadFile] = File(..., description="Up to 10 source images"),
-    output_format: str | None = Form(None),
-    background: str | None = Form(None),
-    feather: float = Form(0.0),
-    threshold: float | None = Form(None),
-    edge_contrast: float = Form(0.0),
-    max_output_dimension: int | None = Form(None),
-    upload: bool = Form(False),
-    include_base64: bool = Form(False),
     identity: str = Depends(require_api_key),
     settings: Settings = Depends(get_settings),
 ) -> dict:
@@ -292,10 +200,7 @@ async def remove_background_batch(
     for _ in files:
         enforce_rate_limit(request, identity)
 
-    options = _options_from_form(
-        output_format, background, feather, threshold, edge_contrast,
-        max_output_dimension, upload,
-    )
+    options = ProcessingOptions()
 
     results: list[dict] = []
     for upload_file in files:
@@ -303,7 +208,6 @@ async def remove_background_batch(
         try:
             data = await _read_upload(upload_file, settings)
             result = await _run_pipeline(data, options, settings, upload_file.content_type)
-            storage_url = await _maybe_upload(result, name, options)
             results.append(
                 {
                     "filename": name,
@@ -311,12 +215,8 @@ async def remove_background_batch(
                     "output_filename": _output_filename(name, result.extension),
                     "content_type": result.media_type,
                     "bytes": len(result.payload),
-                    "image_base64": (
-                        base64.b64encode(result.payload).decode()
-                        if include_base64
-                        else None
-                    ),
-                    "storage_url": storage_url,
+                    "image_base64": base64.b64encode(result.payload).decode(),
+                    "storage_url": None,
                     "meta": result.meta.model_dump(),
                     "timings_ms": result.timings_ms,
                 }
@@ -354,7 +254,7 @@ async def remove_background_from_url(
     data, content_type = await asyncio.to_thread(
         fetch_image_bytes, str(payload.image_url), settings
     )
-    options = ProcessingOptions(**payload.model_dump(exclude={"image_url"}))
+    options = ProcessingOptions()
     result = await _run_pipeline(data, options, settings, content_type)
 
     filename = _output_filename(

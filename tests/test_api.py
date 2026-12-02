@@ -58,29 +58,6 @@ def test_remove_request_id_header(client):
     assert response.headers["X-Request-ID"]
 
 
-def test_remove_mask_output_is_grayscale(client):
-    response = client.post(
-        "/v1/remove",
-        files={"file": ("a.png", make_image((64, 64)), "image/png")},
-        data={"output_format": "mask"},
-    )
-    assert response.status_code == 200
-    assert Image.open(io.BytesIO(response.content)).mode == "L"
-
-
-def test_remove_jpeg_output_flattens_on_background(client):
-    response = client.post(
-        "/v1/remove",
-        files={"file": ("a.png", make_image((64, 64)), "image/png")},
-        data={"output_format": "jpeg", "background": "#00ff00"},
-    )
-    assert response.status_code == 200
-    out = Image.open(io.BytesIO(response.content))
-    assert out.mode == "RGB"
-    red, green, blue = out.getpixel((1, 1))
-    assert green > 200 and red < 60 and blue < 60
-
-
 def test_remove_rejects_non_image(client):
     response = client.post(
         "/v1/remove", files={"file": ("x.png", b"not an image", "image/png")}
@@ -112,18 +89,8 @@ def test_remove_rejects_too_many_pixels(client):
     assert response.status_code == 413
 
 
-def test_remove_rejects_bad_options(client):
-    response = client.post(
-        "/v1/remove",
-        files={"file": ("a.png", make_image(), "image/png")},
-        data={"background": "octarine"},
-    )
-    assert response.status_code == 400
-    assert response.json()["error"]["code"] == "invalid_options"
-
-
 def test_remove_missing_file_is_422(client):
-    response = client.post("/v1/remove", data={"output_format": "png"})
+    response = client.post("/v1/remove")
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "validation_error"
 
@@ -140,34 +107,6 @@ def test_remove_json_returns_base64(client):
     assert "inference" in body["timings_ms"]
     decoded = base64.b64decode(body["image_base64"])
     assert Image.open(io.BytesIO(decoded)).size == (80, 80)
-
-
-def test_remove_json_can_omit_base64(client):
-    response = client.post(
-        "/v1/remove/json",
-        files={"file": ("a.png", make_image(), "image/png")},
-        data={"include_base64": "false"},
-    )
-    assert response.json()["image_base64"] is None
-
-
-def test_remove_json_upload_without_storage_is_rejected(client):
-    response = client.post(
-        "/v1/remove/json",
-        files={"file": ("a.png", make_image(), "image/png")},
-        data={"upload": "true"},
-    )
-    assert response.status_code == 400
-    assert response.json()["error"]["code"] == "storage_disabled"
-
-
-def test_max_output_dimension_downscales_result(client):
-    response = client.post(
-        "/v1/remove",
-        files={"file": ("a.png", make_image((400, 200)), "image/png")},
-        data={"max_output_dimension": "100"},
-    )
-    assert Image.open(io.BytesIO(response.content)).size == (100, 50)
 
 
 def test_batch_processes_several_files(client):
